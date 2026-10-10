@@ -1,0 +1,30 @@
+{
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "threads": 4,
+  "new_tokens": 128,
+  "prefill_len": 512,
+  "runs": 5,
+  "backends": {
+    "engine_fp32": {
+      "decode_tok_s": 15.433351660937163,
+      "prefill_tok_s": 128.32799168528715,
+      "weight_bytes": 1975959040
+    },
+    "engine_int8": {
+      "decode_tok_s": 32.81505500373068,
+      "prefill_tok_s": 133.18124669651732,
+      "weight_bytes": 524947968
+    },
+    "engine_int8_unfused": {
+      "decode_tok_s": 34.642604853738426,
+      "prefill_tok_s": 131.06973001488436,
+      "weight_bytes": 524947968
+    },
+    "torch_fp32": {
+      "decode_tok_s": 14.10486611744293,
+      "prefill_tok_s": 292.76625213237156,
+      "weight_bytes": 1976131072
+    }
+  },
+  "peak_rss_gb": 3.608816
+}
