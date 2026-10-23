@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # kgen
 
 TINY = dict(
     vocab_size=512, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
