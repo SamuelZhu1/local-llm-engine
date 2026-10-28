@@ -1,10 +1,15 @@
 #include "model.h"
 
-#include <fcntl.h>
 #include <omp.h>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <cmath>
 #include <cstring>
@@ -62,6 +67,19 @@ Model::Model(const std::string& path, int threads, int max_ctx)
     : max_ctx_(max_ctx) {
   if (threads > 0) omp_set_num_threads(threads);
 
+#ifdef _WIN32
+  HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
+  LARGE_INTEGER size;
+  GetFileSizeEx(file, &size);
+  map_size_ = static_cast<size_t>(size.QuadPart);
+  HANDLE mapping = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  map_ = mapping ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) : nullptr;
+  if (mapping) CloseHandle(mapping);  // the view keeps the mapping alive
+  CloseHandle(file);
+  if (!map_) throw std::runtime_error("MapViewOfFile failed");
+#else
   int fd = open(path.c_str(), O_RDONLY);
   if (fd < 0) throw std::runtime_error("cannot open " + path);
   struct stat st;
@@ -70,6 +88,7 @@ Model::Model(const std::string& path, int threads, int max_ctx)
   map_ = mmap(nullptr, map_size_, PROT_READ, MAP_PRIVATE, fd, 0);
   close(fd);
   if (map_ == MAP_FAILED) throw std::runtime_error("mmap failed");
+#endif
 
   const auto* base = static_cast<const uint8_t*>(map_);
   Header h;
@@ -135,7 +154,11 @@ Model::Model(const std::string& path, int threads, int max_ctx)
 }
 
 Model::~Model() {
+#ifdef _WIN32
+  if (map_) UnmapViewOfFile(map_);
+#else
   if (map_) munmap(map_, map_size_);
+#endif
 }
 
 void Model::matvec(const Mat& m, const float* x, float* y,

@@ -4,6 +4,9 @@
 
 #include "kernels.h"
 #include "model.h"
+#ifdef LLE_GPU
+#include "gpu/gpu_model.h"
+#endif
 
 namespace py = pybind11;
 using lle::Model;
@@ -118,6 +121,63 @@ PYBIND11_MODULE(llmengine, m) {
         }
         return out;
       });
+
+#ifdef LLE_GPU
+  m.attr("has_gpu") = true;
+  py::class_<lle::GpuModel>(m, "GpuModel")
+      .def(py::init([](const std::string& path, const std::string& kernels, int device, int max_ctx,
+                       int max_chunk, bool profile) {
+             lle::GpuOptions o;
+             o.device_index = device;
+             o.max_ctx = max_ctx;
+             o.max_chunk = max_chunk;
+             o.profile = profile;
+             return std::make_unique<lle::GpuModel>(path, kernels, o);
+           }),
+           py::arg("path"), py::arg("kernels"), py::arg("device") = -1, py::arg("max_ctx") = 2048,
+           py::arg("max_chunk") = 256, py::arg("profile") = false)
+      .def("prefill",
+           [](lle::GpuModel& self, arr<int32_t> ids) {
+             const float* p;
+             {
+               py::gil_scoped_release nogil;
+               p = self.prefill(ids.data(), static_cast<int>(ids.size()));
+             }
+             py::array_t<float> out(self.vocab());
+             std::copy(p, p + self.vocab(), out.mutable_data());
+             return out;
+           })
+      .def("decode",
+           [](lle::GpuModel& self, int32_t token) {
+             const float* p;
+             {
+               py::gil_scoped_release nogil;
+               p = self.decode(token);
+             }
+             py::array_t<float> out(self.vocab());
+             std::copy(p, p + self.vocab(), out.mutable_data());
+             return out;
+           })
+      .def("reset", &lle::GpuModel::reset)
+      .def_property_readonly("pos", &lle::GpuModel::pos)
+      .def_property_readonly("vocab", &lle::GpuModel::vocab)
+      .def_property_readonly("device_name", &lle::GpuModel::device_name)
+      .def_property_readonly("fused", &lle::GpuModel::fused)
+      .def_property_readonly("launches_per_token", &lle::GpuModel::launches_per_token)
+      .def_property_readonly("decode_weight_bytes", &lle::GpuModel::decode_weight_bytes)
+      .def_property_readonly("programs_from_cache", &lle::GpuModel::programs_from_cache)
+      .def("set_profile", &lle::GpuModel::set_profile)
+      .def("clear_times", &lle::GpuModel::clear_times)
+      .def("kernel_times", [](const lle::GpuModel& self) {
+        py::dict d;
+        for (const auto& [name, t] : self.kernel_times()) d[py::str(name)] = py::make_tuple(t.total_us, t.calls);
+        return d;
+      })
+      .def("copy_bandwidth_gbs", &lle::GpuModel::copy_bandwidth_gbs, py::arg("bytes") = size_t(256) << 20,
+           py::arg("runs") = 10);
+#else
+  m.attr("has_gpu") = false;
+#endif
 
   py::module_ k = m.def_submodule("kernels", "raw kernels for testing");
   k.attr("GROUP") = lle::kGroup;
