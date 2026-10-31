@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import codegen, passes, schedule
-from .ir import build_graph
+from .ir import build_graph, logits_all_post
 from .model import ModelConfig
 
 MODES = ("decode", "prefill")
@@ -71,7 +71,7 @@ def compile_model(cfg: ModelConfig, fuse: bool = True, tune_cache: dict = None,
             dsched[n.attrs["weight"]] = _lookup(tune_cache, device, key) or dict(schedule.DEFAULT_MATVEC)
     layouts = passes.assign_layouts(dsched)
     gsched = {}
-    for n in graphs["prefill"].layer:
+    for n in graphs["prefill"].layer + logits_all_post(cfg):
         if n.op == "matmul":
             key = codegen._tune_key("gemm", n) + (" fp16" if half else "")
             default = dict(schedule.DEFAULT_GEMM, half=int(half))
@@ -90,6 +90,13 @@ def compile_model(cfg: ModelConfig, fuse: bool = True, tune_cache: dict = None,
                 prog.kernels[spec.name] = spec
                 launches.append({"kernel": spec.name, "bind": dict(spec.binds)})
             prog.programs[m][part] = launches
+    # prefill_all: same layers as prefill, logits for every position.
+    launches = []
+    for node in logits_all_post(cfg):
+        spec = _lower(node, "prefill", cfg, dsched, gsched, layouts)
+        prog.kernels[spec.name] = spec
+        launches.append({"kernel": spec.name, "bind": dict(spec.binds)})
+    prog.programs["prefill_all"] = dict(prog.programs["prefill"], post=launches)
     return prog
 
 
@@ -115,7 +122,7 @@ def write(prog: Program, out_dir) -> Path:
         "layouts": prog.layouts,
         "kernels": kernels,
         "programs": prog.programs,
-        "launches_per_token": {m: prog.launches(m) for m in MODES},
+        "launches_per_token": {m: prog.launches(m) for m in MODES},  # prefill: per chunk
         "fusion_log": prog.log,
     }
     path = out / "manifest.json"

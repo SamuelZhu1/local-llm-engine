@@ -486,7 +486,7 @@ def emit_rmsnorm(node, cfg: ModelConfig, wg: int = 128) -> KernelSpec:
     C = node.attrs["cols"]
     gamma = node.attrs.get("gamma")
     last = node.attrs.get("last_row", False)
-    name = "rmsnorm_final" if gamma else "rmsnorm"
+    name = ("rmsnorm_final" if last else "rmsnorm_final_all") if gamma else "rmsnorm"
     gparam = "__global const float* restrict gamma, " if gamma else ""
     gmul = " * gamma[i]" if gamma else ""
     src = HEADER.format(sig=name, sched={"wg": wg}) + f"""

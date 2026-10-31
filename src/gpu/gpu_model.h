@@ -49,6 +49,9 @@ class GpuModel {
   // return the logits of the last one (host copy, valid until the next call).
   const float* prefill(const int32_t* tokens, int n);
   const float* decode(int32_t token);
+  // Logits for every prompt position ([n x vocab]), for perplexity. Uses the
+  // manifest's prefill_all program (lm_head as a GEMM over all rows).
+  std::vector<float> prefill_all(const int32_t* tokens, int n);
   void reset() { pos_ = 0; }
   int pos() const { return pos_; }
   int vocab() const { return vocab_; }
@@ -100,6 +103,7 @@ class GpuModel {
   cl_mem buffer(const std::string& name, int layer);
   cl_mem upload(const void* data, size_t bytes);
   void run(Program& p, int T);
+  void collect_times();
 
   json::Value manifest_;
   std::string device_name_;
@@ -118,7 +122,8 @@ class GpuModel {
   std::vector<cl_program> programs_;
   std::map<std::string, cl_mem> global_bufs_;
   std::vector<std::map<std::string, cl_mem>> layer_bufs_;
-  Program decode_, prefill_;
+  Program decode_, prefill_, prefill_all_;
+  bool have_all_ = false;
   int64_t scalars_[5] = {0, 0, 0, 0, 0};  // T, pos0, Tm1, max_ctx, zero
   std::vector<float> logits_;
   std::map<std::string, KernelTime> times_;

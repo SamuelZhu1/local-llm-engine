@@ -403,6 +403,34 @@ const float* GpuModel::prefill(const int32_t* tokens, int n) {
   check(clEnqueueReadBuffer(queue_, global_bufs_["logits"], CL_TRUE, 0, logits_.size() * 4, logits_.data(), 0,
                             nullptr, nullptr),
         "read logits");
+  collect_times();
+  return logits_.data();
+}
+
+std::vector<float> GpuModel::prefill_all(const int32_t* tokens, int n) {
+  if (pos_ + n > opt_.max_ctx) throw std::runtime_error("context is full");
+  if (!have_all_) {
+    global_bufs_["all_logits"] = upload(nullptr, static_cast<size_t>(opt_.max_chunk) * vocab_ * 4);
+    prefill_all_ = link(manifest_["programs"]["prefill_all"]);
+    have_all_ = true;
+  }
+  std::vector<float> out(static_cast<size_t>(n) * vocab_);
+  cl_mem tok = global_bufs_["tokens"];
+  for (int i = 0; i < n; i += opt_.max_chunk) {
+    const int T = std::min(opt_.max_chunk, n - i);
+    check(clEnqueueWriteBuffer(queue_, tok, CL_FALSE, 0, T * sizeof(int32_t), tokens + i, 0, nullptr, nullptr),
+          "write tokens");
+    run(prefill_all_, T);
+    pos_ += T;
+    check(clEnqueueReadBuffer(queue_, global_bufs_["all_logits"], CL_TRUE, 0, static_cast<size_t>(T) * vocab_ * 4,
+                              out.data() + static_cast<size_t>(i) * vocab_, 0, nullptr, nullptr),
+          "read all_logits");
+  }
+  collect_times();
+  return out;
+}
+
+void GpuModel::collect_times() {
   if (profile_) {
     for (auto& [name, ev] : events_) {
       cl_ulong a = 0, b = 0;
@@ -415,7 +443,6 @@ const float* GpuModel::prefill(const int32_t* tokens, int n) {
     }
     events_.clear();
   }
-  return logits_.data();
 }
 
 const float* GpuModel::decode(int32_t token) { return prefill(&token, 1); }

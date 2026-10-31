@@ -79,3 +79,13 @@ def build_graph(cfg: ModelConfig, mode: str) -> Graph:
              {"weight": "embed", "rows": cfg.vocab, "cols": H, "last_row": True}),
     ]
     return Graph(mode, cfg, pre, layer, post)
+
+
+def logits_all_post(cfg: ModelConfig) -> list:
+    """Output head for every position of a prefill chunk (for perplexity):
+    final norm on all rows, then the lm_head as a GEMM into all_logits."""
+    return [
+        Node("rmsnorm", ["x", "final_norm"], ["xb"], {"gamma": "final_norm", "cols": cfg.hidden}),
+        Node("matmul", ["embed.q", "embed.s", "xb"], ["all_logits"],
+             {"weight": "embed", "rows": cfg.vocab, "cols": cfg.hidden}),
+    ]
