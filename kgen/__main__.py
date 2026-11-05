@@ -3,7 +3,7 @@
   python -m kgen devices
   python -m kgen build  --model qwen.bin|cfg.json --out build/kernels_fused [--no-fuse] [--half]
                         [--tune-cache tune_cache.json] [--device-index N] [--explain]
-  python -m kgen tune   --model ... [--budget 60] [--kernel wgu] [--kind gemm] [--half]
+  python -m kgen tune   --model ... [--budget 60] [--kernel wgu] [--kind gemm] [--half] [--no-fuse]
                         [--prefill-tokens 512] [--results results/tune_<gpu>.json]
 """
 import argparse
@@ -40,6 +40,7 @@ def main(argv=None):
     t.add_argument("--kind", choices=["matvec", "gemm", "all"], default="all")
     t.add_argument("--prefill-tokens", type=int, default=512)
     t.add_argument("--results", default=None, help="write every schedule's result here")
+    t.add_argument("--no-fuse", action="store_true", help="tune the unfused graph's kernels")
     a = ap.parse_args(argv)
 
     if a.cmd == "devices":
@@ -85,7 +86,7 @@ def main(argv=None):
         runner = runtime.Runner(_device(a), profile=True)
         kinds = ("matvec", "gemm") if a.kind == "all" else (a.kind,)
         tune.tune(cfg, runner, a.budget, a.prefill_tokens, a.half, a.kernel, kinds,
-                  a.tune_cache, a.results)
+                  a.tune_cache, a.results, fuse=not a.no_fuse)
         return 0
 
 

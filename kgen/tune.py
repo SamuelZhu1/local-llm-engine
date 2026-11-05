@@ -143,7 +143,7 @@ def tune_node(runner, kind, node, cfg, budget_s=60.0, T=512, max_ctx=2048, half=
 
 
 def tune(cfg: ModelConfig, runner, budget_s=60.0, T=512, half=False, only=None, kinds=("matvec", "gemm"),
-         cache_path="tune_cache.json", results_path=None, log=print):
+         cache_path="tune_cache.json", results_path=None, log=print, fuse=True):
     from .runtime import device_name
     dev = device_name(runner.dev)
     cache_path = Path(cache_path)
@@ -154,14 +154,14 @@ def tune(cfg: ModelConfig, runner, budget_s=60.0, T=512, half=False, only=None, 
     # Decode matvecs first: they pick each weight's layout, which the
     # prefill GEMM of the same weight then has to read.
     layouts = {}
-    for kind, node in tunable_nodes(cfg):
+    for kind, node in tunable_nodes(cfg, fuse):
         if kind not in kinds:
             continue
         if only and only not in codegen._sig(node, "decode" if kind == "matvec" else "prefill"):
             continue
         w = node.attrs["weight"]
         gl = layouts.get(w) or passes.assign_layouts(
-            {w: (entries.get(codegen._tune_key("matvec", _decode_twin(cfg, w))) or {}).get(
+            {w: (entries.get(codegen._tune_key("matvec", _decode_twin(cfg, w, fuse))) or {}).get(
                 "best", schedule.DEFAULT_MATVEC)})[w]
         best, default_us, results = tune_node(runner, kind, node, cfg, budget_s, T, half=half and kind == "gemm",
                                               gemm_layout=gl, log=log)
@@ -173,12 +173,17 @@ def tune(cfg: ModelConfig, runner, budget_s=60.0, T=512, half=False, only=None, 
         all_results[key] = results
         cache_path.write_text(json.dumps(cache, indent=1))
     if results_path:
-        Path(results_path).write_text(json.dumps({"device": dev, "results": all_results}, indent=1))
+        p = Path(results_path)
+        old = json.loads(p.read_text())["results"] if p.exists() else {}
+        old.update(all_results)
+        p.write_text(json.dumps({"device": dev, "results": old}, indent=1))
     return cache
 
 
-def _decode_twin(cfg, weight):
-    g = passes.fuse(build_graph(cfg, "decode"))
+def _decode_twin(cfg, weight, fuse=True):
+    g = build_graph(cfg, "decode")
+    if fuse:
+        g = passes.fuse(g)
     for n in g.layer + g.post:
         if n.op == "matmul" and n.attrs["weight"] == weight:
             return n

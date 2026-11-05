@@ -82,6 +82,74 @@ tracker (Python) -> HF tokenizer -> llmengine.Model.prefill/decode (pybind11)
   0 `operator new` calls over 200 decoded tokens. With the default 2,048-token
   context the arena is 71 MB.
 
+## GPU backend: kgen, a small OpenCL kernel compiler
+
+Hand-writing every fused kernel for a CPU was slow, and my laptop's GPU sat
+idle, so the GPU backend's kernels are not written by hand. `kgen/` is a small
+compiler (Python) that takes the model's op graph, fuses ops, picks a
+schedule for each kernel, and generates OpenCL C. A C++ host backend
+(`src/gpu/`) loads what it generates and runs the model on the GPU.
+
+```
+model config (weights header or JSON)
+  -> graph IR: embed, rmsnorm, matmul, add_bias, rope_kv, attention, residual_add, swiglu, ...
+  -> fusion pass      rmsnorm -> per-token scale of the next matmul (gammas are folded at export)
+                      bias / residual add -> matmul epilogue
+                      RoPE + KV-cache write, SwiGLU -> pair epilogues (matrix-vector kernels only)
+  -> schedule         default, or the autotuner's best for this device (tune_cache.json)
+  -> layout pass      weights stay row-major, or q8_tiled16 if the chosen kernel owns a row per work-item
+  -> OpenCL C codegen sizes, tiles, vector widths and unrolling baked in as constants
+  -> manifest.json    kernels, argument bindings, launch grids, decode / prefill programs
+C++ host (OpenCL 1.2): builds each kernel once and caches the binary, keeps INT8 weights and the
+KV cache in device buffers, binds buffers by name and replays the decode or prefill program.
+```
+
+- **Fusion.** A decoded token is 291 kernel launches unfused (12 per layer) and
+  123 fused (5 per layer: QKV+norm+bias+RoPE+KV write, attention, o_proj+residual,
+  gate/up+norm+SwiGLU, down+residual). The pass logs why it fuses or refuses each
+  op (`python -m kgen build ... --explain`). RoPE and SwiGLU read two output rows
+  at once, so they only fuse into the matrix-vector kernel, where one work-item
+  owns both rows; in the prefill GEMM tile those rows land on different
+  work-items, and attention reduces over the whole KV cache, so neither fuses there.
+- **Schedules.** Decode matrix-vector kernels: a cooperative variant (several
+  work-items split a row's columns, then reduce in local memory) and a
+  row-per-work-item variant on the `q8_tiled16` layout (16 rows' 16-byte chunks
+  stored together so neighbouring work-items read neighbouring bytes). Knobs:
+  work-group size, rows per work-group, vector width (4/8/16), unroll factor
+  (separate accumulators per step), staging the input vector in local memory.
+  Prefill GEMM: row and token tile sizes, register micro-tile, K tile, and an
+  FP16 variant (`cl_khr_fp16`) that keeps tiles and products in half precision
+  and accumulates each K tile into FP32.
+- **Autotuner** (`python -m kgen tune`). Compiles every candidate on the device,
+  reads `CL_KERNEL_PRIVATE_MEM_SIZE` (non-zero means register spills) and
+  `CL_KERNEL_WORK_GROUP_SIZE` (smaller than the schedule's work-group means the
+  registers per work-item no longer fit a whole work-group, so it is rejected),
+  checks the output against numpy, then times it with profiling events.
+- **Correctness.** Every schedule in the search space (about 1,500 across the
+  nine matmul kernels) is checked against numpy on PoCL, the portable OpenCL
+  runtime for CPUs, with `KGEN_FULL_SPACE=1`; CI checks a fixed sample of 30 per
+  kernel. The full model on the GPU backend is compared with the CPU engine
+  (`tests/test_gpu_model.py`, `scripts/accuracy_gpu.py`).
+
+GPU_RESULTS_PLACEHOLDER
+
+Run it on a GPU (Windows or Linux, any OpenCL 1.2 GPU driver):
+
+```bash
+pip install numpy pyopencl                       # kgen needs only these
+python -m kgen devices
+python -m kgen tune  --model qwen_int8.bin --budget 60            # writes tune_cache.json
+python -m kgen build --model qwen_int8.bin --out gpu_build/fused  # uses tune_cache.json if present
+cmake -S . -B build && cmake --build build --config Release       # builds bench_gpu
+build/bench_gpu --weights qwen_int8.bin --kernels gpu_build/fused --cpu
+# or every measurement at once:
+python scripts/run_gpu_measurements.py --model-dir Qwen2.5-0.5B-Instruct --weights qwen_int8.bin \
+    --wikitext test-00000-of-00001.parquet --bench build/bench_gpu
+```
+
+On Windows, CMake downloads the Khronos OpenCL headers and ICD loader if no
+OpenCL SDK is installed; the GPU driver provides the OpenCL runtime.
+
 ## Build and run
 
 ```bash
@@ -122,5 +190,12 @@ python scripts/profile_decode.py qwen_int8.bin     # fusion on/off, run under pe
   Transformers layer by layer (the first layer whose PCC drops is where a bug
   is), decode path vs prefill path, and every fusion switch vs the fused path.
 
-CI (GitHub Actions) builds the library, runs both suites, and needs no model
-download. Bugs found along the way are in [`docs/bugs.md`](docs/bugs.md).
+- `tests/test_kgen.py`: fusion legality, layout round trip, every generated
+  kernel and whole layers against a numpy reference on an OpenCL device.
+- `tests/test_gpu_model.py` and `tests/cpp/test_gpu_host.cpp`: the C++ OpenCL
+  backend against the CPU engine (fused, unfused, tiled layout, chunked
+  prefill, logits for every position), the program binary cache, and the
+  manifest parser.
+
+CI (GitHub Actions) builds the library, runs all suites on PoCL (so no GPU is
+needed for correctness), and needs no model download. Bugs found along the way are in [`docs/bugs.md`](docs/bugs.md).
