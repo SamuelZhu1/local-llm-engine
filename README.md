@@ -125,7 +125,7 @@ KV cache in device buffers, binds buffers by name and replays the decode or pref
   `CL_KERNEL_WORK_GROUP_SIZE` (smaller than the schedule's work-group means the
   registers per work-item no longer fit a whole work-group, so it is rejected),
   checks the output against numpy, then times it with profiling events.
-- **Correctness.** Every schedule in the search space (about 1,500 across the
+- **Correctness.** Every schedule in the search space (1,568 across the
   nine matmul kernels) is checked against numpy on PoCL, the portable OpenCL
   runtime for CPUs, with `KGEN_FULL_SPACE=1`; CI checks a fixed sample of 30 per
   kernel. The full model on the GPU backend is compared with the CPU engine
