@@ -45,6 +45,15 @@ void gemm_f32(const float* W, const float* X, float* Y, int T, int rows,
 void gemm_q8(const int8_t* Wq, const float* scales, const float* X, float* Y,
              int T, int rows, int cols, const float* bias = nullptr);
 
+// Same result as gemm_q8 for a few tokens (speculative decoding verify):
+// weights are widened in registers and reused across up to 4 tokens at once.
+constexpr int kSmallBatch = 16;
+extern bool use_avx512;  // AVX-512 path when built with LLE_AVX512
+extern int small_block;  // tokens per register block (1 to 4); 0 = pick by T
+void gemm_q8_small(const int8_t* Wq, const float* scales, const float* X,
+                   float* Y, int T, int rows, int cols,
+                   const float* bias = nullptr);
+
 // ---- attention ----
 // RoPE (rotate-half layout, as in Qwen2/Llama) on one head vector in place.
 void rope_inplace(float* v, int head_dim, const float* cos, const float* sin);

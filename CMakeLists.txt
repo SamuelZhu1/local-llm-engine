@@ -12,6 +12,12 @@ if(MSVC)
   set(LLE_WARN /W3)
 else()
   set(LLE_SIMD -O3 -mavx2 -mfma)
+  # Optional AVX-512 path for the few-token verify kernel (speculative
+  # decoding). Off by default so the build runs on any AVX2 machine.
+  option(LLE_AVX512 "Build the AVX-512 verify kernel" OFF)
+  if(LLE_AVX512)
+    list(APPEND LLE_SIMD -mavx512f)
+  endif()
   set(LLE_WARN -Wall -Wextra)
 endif()
 

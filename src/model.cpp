@@ -139,6 +139,8 @@ Model::Model(const std::string& path, int threads, int max_ctx)
     p += (sizes[i] + 15) & ~size_t(15);
   }
 
+  vlogits_.assign(static_cast<size_t>(kMaxVerify) * cfg_.vocab, 0.0f);
+
   // RoPE tables (rotate-half layout).
   const int half = cfg_.head_dim / 2;
   rope_cos_.resize(static_cast<size_t>(max_ctx_) * half);
@@ -170,6 +172,8 @@ void Model::matvec(const Mat& m, const float* x, float* y,
 void Model::matmat(const Mat& m, const float* X, float* Y, int T,
                    const float* bias) const {
   if (T == 1) return matvec(m, X, Y, bias);
+  if (m.q && small_batch_kernel && T <= kSmallBatch)
+    return gemm_q8_small(m.q, m.s, X, Y, T, m.rows, m.cols, bias);
   if (m.q) gemm_q8(m.q, m.s, X, Y, T, m.rows, m.cols, bias);
   else gemm_f32(m.f, X, Y, T, m.rows, m.cols, bias);
 }
@@ -211,6 +215,42 @@ std::vector<float> Model::prefill_all(const int32_t* tokens, int n) {
 
 const float* Model::decode(int32_t token) {
   return prefill(&token, 1);
+}
+
+namespace {
+int32_t argmax_row(const float* v, int n) {
+  int best = 0;
+  for (int i = 1; i < n; ++i)
+    if (v[i] > v[best]) best = i;
+  return best;
+}
+}  // namespace
+
+int32_t Model::next_token(const int32_t* tokens, int n) {
+  return argmax_row(prefill(tokens, n), cfg_.vocab);
+}
+
+void Model::verify(const int32_t* tokens, int n, int32_t* out) {
+  if (n < 1 || n > kMaxVerify) throw std::invalid_argument("verify: 1 <= n <= kMaxVerify");
+  if (pos_ + n > max_ctx_) throw std::runtime_error("context is full");
+  if (trace) trace_.assign(cfg_.n_layers, {});
+  if (n == 1) {
+    out[0] = next_token(tokens, 1);
+    return;
+  }
+  // One chunk: every weight tile is read once for all n tokens, which is
+  // what makes checking n draft tokens cheaper than n decode steps.
+  all_logits_ = vlogits_.data();
+  forward_chunk(tokens, n, false);
+  all_logits_ = nullptr;
+  const int V = cfg_.vocab;
+#pragma omp parallel for schedule(static)
+  for (int t = 0; t < n; ++t) out[t] = argmax_row(vlogits_.data() + static_cast<size_t>(t) * V, V);
+}
+
+void Model::truncate(int pos) {
+  if (pos < 0 || pos > pos_) throw std::out_of_range("truncate: pos must be in [0, pos()]");
+  pos_ = pos;
 }
 
 void Model::forward_chunk(const int32_t* tokens, int T, bool want_logits) {

@@ -231,6 +231,124 @@ void gemm_q8(const int8_t* Wq, const float* scales, const float* X, float* Y,
   }
 }
 
+// ---- small-batch INT8 GEMM (speculative decoding verify step) ----
+// For a handful of tokens the tiled GEMM above spends its time dequantizing
+// whole tiles to FP32. Here each row is read the way gemv_q8 reads it: 16
+// int8 weights are widened in registers and used for up to 4 tokens before
+// the next 16 are loaded, so the weights cross the memory bus once per row
+// (later token blocks find the row in L1) and FP32 weights never exist.
+namespace {
+template <int NT>
+inline void dot_q8_multi(const int8_t* q, const float* scales, const float* X,
+                         size_t xstride, int cols, float* out) {
+  // Two accumulators per token (low and high 8 lanes) and the group scale
+  // multiplied into the widened weights once, so each accumulator sees one
+  // FMA per 16 weights. A per-group accumulator per token would chain two
+  // dependent FMAs per 16 weights and stall on FMA latency at 3 or 4 tokens.
+  __m256 lo_acc[NT], hi_acc[NT];
+  for (int t = 0; t < NT; ++t) lo_acc[t] = hi_acc[t] = _mm256_setzero_ps();
+  const int groups = cols / kGroup;
+  for (int g = 0; g < groups; ++g) {
+    const __m256 s = _mm256_set1_ps(scales[g]);
+    for (int k = 0; k < kGroup; k += 16) {
+      __m256 lo, hi;
+      widen16(q + g * kGroup + k, lo, hi);
+      lo = _mm256_mul_ps(lo, s);
+      hi = _mm256_mul_ps(hi, s);
+      const int c = g * kGroup + k;
+      for (int t = 0; t < NT; ++t) {
+        const float* xt = X + t * xstride + c;
+        lo_acc[t] = _mm256_fmadd_ps(lo, _mm256_loadu_ps(xt), lo_acc[t]);
+        hi_acc[t] = _mm256_fmadd_ps(hi, _mm256_loadu_ps(xt + 8), hi_acc[t]);
+      }
+    }
+  }
+  for (int t = 0; t < NT; ++t) out[t] = hsum(_mm256_add_ps(lo_acc[t], hi_acc[t]));
+}
+
+#if defined(__AVX512F__)
+// AVX-512 version: 16 int8 weights widen to one 16-float register, so each
+// token needs one FMA per 16 weights instead of two, and 8 tokens' 16-lane
+// accumulators fit in the 32 zmm registers.
+template <int NT>
+inline void dot_q8_multi512(const int8_t* q, const float* scales, const float* X,
+                            size_t xstride, int cols, float* out) {
+  __m512 acc[NT];
+  for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
+  const int groups = cols / kGroup;
+  for (int g = 0; g < groups; ++g) {
+    const __m512 s = _mm512_set1_ps(scales[g]);
+    for (int k = 0; k < kGroup; k += 16) {
+      __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + g * kGroup + k));
+      const __m512 w = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(v)), s);
+      const int c = g * kGroup + k;
+      for (int t = 0; t < NT; ++t)
+        acc[t] = _mm512_fmadd_ps(w, _mm512_loadu_ps(X + t * xstride + c), acc[t]);
+    }
+  }
+  for (int t = 0; t < NT; ++t) out[t] = _mm512_reduce_add_ps(acc[t]);
+}
+#endif
+}  // namespace
+
+int small_block = 0;
+bool use_avx512 = true;
+void gemm_q8_small(const int8_t* Wq, const float* scales, const float* X,
+                   float* Y, int T, int rows, int cols, const float* bias) {
+  const int gpr = cols / kGroup;
+  // Tokens per register block. Measured on the 4-core Xeon VM (Qwen2.5-1.5B
+  // verify step, median of 10): blocks of 2 are fastest up to 6 tokens and
+  // blocks of 4 from 7 on (8 tokens: 150 ms vs 188 ms). small_block > 0
+  // overrides it for benchmarking.
+  const int block = small_block > 0 ? small_block : (T >= 7 ? 4 : 2);
+#if defined(__AVX512F__)
+  if (use_avx512) {
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < rows; ++r) {
+      const int8_t* q = Wq + static_cast<size_t>(r) * cols;
+      const float* sc = scales + static_cast<size_t>(r) * gpr;
+      float v[8];
+      const int blk512 = small_block > 0 ? small_block : 8;
+      for (int t0 = 0; t0 < T; t0 += blk512) {
+        const int nt = std::min(blk512, T - t0);
+        const float* x0 = X + static_cast<size_t>(t0) * cols;
+        switch (nt) {
+          case 8: dot_q8_multi512<8>(q, sc, x0, cols, cols, v); break;
+          case 7: dot_q8_multi512<7>(q, sc, x0, cols, cols, v); break;
+          case 6: dot_q8_multi512<6>(q, sc, x0, cols, cols, v); break;
+          case 5: dot_q8_multi512<5>(q, sc, x0, cols, cols, v); break;
+          case 4: dot_q8_multi512<4>(q, sc, x0, cols, cols, v); break;
+          case 3: dot_q8_multi512<3>(q, sc, x0, cols, cols, v); break;
+          case 2: dot_q8_multi512<2>(q, sc, x0, cols, cols, v); break;
+          default: dot_q8_multi512<1>(q, sc, x0, cols, cols, v); break;
+        }
+        for (int t = 0; t < nt; ++t)
+          Y[static_cast<size_t>(t0 + t) * rows + r] = bias ? v[t] + bias[r] : v[t];
+      }
+    }
+    return;
+  }
+#endif
+#pragma omp parallel for schedule(static)
+  for (int r = 0; r < rows; ++r) {
+    const int8_t* q = Wq + static_cast<size_t>(r) * cols;
+    const float* sc = scales + static_cast<size_t>(r) * gpr;
+    float v[4];
+    for (int t0 = 0; t0 < T; t0 += block) {
+      const int nt = std::min(block, T - t0);
+      const float* x0 = X + static_cast<size_t>(t0) * cols;
+      switch (nt) {
+        case 4: dot_q8_multi<4>(q, sc, x0, cols, cols, v); break;
+        case 3: dot_q8_multi<3>(q, sc, x0, cols, cols, v); break;
+        case 2: dot_q8_multi<2>(q, sc, x0, cols, cols, v); break;
+        default: dot_q8_multi<1>(q, sc, x0, cols, cols, v); break;
+      }
+      for (int t = 0; t < nt; ++t)
+        Y[static_cast<size_t>(t0 + t) * rows + r] = bias ? v[t] + bias[r] : v[t];
+    }
+  }
+}
+
 // ---- attention ----
 void rope_inplace(float* v, int head_dim, const float* cos, const float* sin) {
   const int half = head_dim / 2;

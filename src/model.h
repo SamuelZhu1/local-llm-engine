@@ -44,6 +44,18 @@ class Model {
   const float* decode(int32_t token);
   void reset() { pos_ = 0; }
 
+  // Speculative decoding support.
+  // verify() runs n tokens at the current position in one chunk and writes
+  // the greedy next token after each of them to out[0..n). n <= kMaxVerify.
+  // The KV cache keeps all n tokens; truncate() drops the rejected ones.
+  static constexpr int kMaxVerify = 16;
+  void verify(const int32_t* tokens, int n, int32_t* out);
+  // Greedy next token after running n tokens (prefill or decode), no logits copy.
+  int32_t next_token(const int32_t* tokens, int n);
+  // Roll the cache back to `pos` tokens. Positions after it are overwritten
+  // by the next call, so nothing needs clearing.
+  void truncate(int pos);
+
   int pos() const { return pos_; }
   bool quantized() const { return quantized_; }
   const Config& config() const { return cfg_; }
@@ -53,6 +65,9 @@ class Model {
   // benchmarked against each other.
   bool fuse_norm = true;    // RMSNorm folded into the following matmul
   bool fuse_swiglu = true;  // gate+up+SiLU*mul in one kernel (decode)
+  // Few-token INT8 kernel for the verify step (off = tiled prefill GEMM),
+  // kept switchable so the two can be benchmarked against each other.
+  bool small_batch_kernel = true;
   bool trace = false; // keep the residual stream after every layer
   // trace_[layer] holds [n_tokens x hidden] from the last prefill/decode call.
   std::vector<std::vector<float>> trace_;
@@ -82,6 +97,7 @@ class Model {
   float *x_, *xb_, *qkv_, *att_, *tmp_, *h_, *gu_, *logits_, *rinv_;
   float *kcache_, *vcache_;
   float* all_logits_ = nullptr;
+  std::vector<float> vlogits_;  // [kMaxVerify x vocab], allocated at load
   std::vector<float> rope_cos_, rope_sin_;  // [max_ctx x head_dim/2]
 };
 

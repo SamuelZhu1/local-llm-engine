@@ -101,12 +101,31 @@ PYBIND11_MODULE(llmengine, m) {
              return out;
            })
       .def("reset", &Model::reset)
+      .def("next_token",
+           [](Model& self, arr<int32_t> ids) {
+             py::gil_scoped_release nogil;
+             return self.next_token(ids.data(), static_cast<int>(ids.size()));
+           })
+      .def("verify",
+           [](Model& self, arr<int32_t> ids) {
+             const int n = static_cast<int>(ids.size());
+             py::array_t<int32_t> out(n);
+             int32_t* o = out.mutable_data();
+             {
+               py::gil_scoped_release nogil;
+               self.verify(ids.data(), n, o);
+             }
+             return out;
+           })
+      .def("truncate", &Model::truncate)
+      .def_property_readonly_static("max_verify", [](py::object) { return Model::kMaxVerify; })
       .def_property_readonly("pos", &Model::pos)
       .def_property_readonly("quantized", &Model::quantized)
       .def_property_readonly("weight_bytes", &Model::weight_bytes)
       .def_property_readonly("vocab", [](const Model& s) { return s.config().vocab; })
       .def_readwrite("fuse_norm", &Model::fuse_norm)
       .def_readwrite("fuse_swiglu", &Model::fuse_swiglu)
+      .def_readwrite("small_batch_kernel", &Model::small_batch_kernel)
       .def_property(
           "fused", [](const Model& s) { return s.fuse_norm && s.fuse_swiglu; },
           [](Model& s, bool v) { s.fuse_norm = v; s.fuse_swiglu = v; })
@@ -193,9 +212,21 @@ PYBIND11_MODULE(llmengine, m) {
 
   py::module_ k = m.def_submodule("kernels", "raw kernels for testing");
   k.attr("GROUP") = lle::kGroup;
+  k.def("set_block", [](int b) { lle::small_block = b; });
+  k.def("set_avx512", [](bool on) { lle::use_avx512 = on; });
+#if defined(__AVX512F__)
+  k.attr("HAS_AVX512") = true;
+#else
+  k.attr("HAS_AVX512") = false;
+#endif
   k.def("gemv_q8", &k_gemv_q8);
   k.def("gemv_f32", &k_gemv_f32);
   k.def("gemm_q8", &k_gemm_q8);
+  k.def("gemm_q8_small", [](arr<int8_t> q, arr<float> s, arr<float> X, int T, int rows, int cols) {
+    py::array_t<float> Y({T, rows});
+    lle::gemm_q8_small(q.data(), s.data(), X.data(), Y.mutable_data(), T, rows, cols);
+    return Y;
+  });
   k.def("gemm_f32", &k_gemm_f32);
   k.def("rmsnorm_swiglu_q8", &k_swiglu_q8);
   k.def("rope", &k_rope);

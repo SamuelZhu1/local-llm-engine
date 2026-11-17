@@ -14,19 +14,49 @@ import struct
 from pathlib import Path
 
 import numpy as np
-from safetensors import safe_open
 
 GROUP = 64
 ALIGN = 64
 
 
-def load_tensors(model_dir: Path) -> dict:
-    tensors = {}
-    for f in sorted(model_dir.glob("*.safetensors")):
-        with safe_open(str(f), framework="pt") as sf:
-            for name in sf.keys():
-                tensors[name] = sf.get_tensor(name).float().numpy()
-    return tensors
+class LazyTensors:
+    """Reads .safetensors files without PyTorch, one tensor at a time, so a
+    3B checkpoint (12 GB as FP32) exports in a few GB of RAM. NumPy has no
+    bfloat16, so BF16 tensors are widened to FP32 by shifting their 16 bits
+    into the top half of a uint32 (bf16 is the top half of an fp32)."""
+
+    def __init__(self, files):
+        self._where = {}
+        for path in files:
+            with open(path, "rb") as f:
+                n = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(n))
+            data = np.memmap(path, dtype=np.uint8, mode="r", offset=8 + n)
+            for name, info in header.items():
+                if name != "__metadata__":
+                    self._where[name] = (data, info)
+
+    def __contains__(self, name):
+        return name in self._where
+
+    def __getitem__(self, name):
+        data, info = self._where[name]
+        a, b = info["data_offsets"]
+        raw = data[a:b]
+        dt = info["dtype"]
+        if dt == "BF16":
+            arr = (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+        elif dt == "F16":
+            arr = raw.view(np.float16).astype(np.float32)
+        elif dt == "F32":
+            arr = np.array(raw.view(np.float32))
+        else:
+            raise SystemExit(f"{name}: dtype {dt} is not supported")
+        return arr.reshape(info["shape"])
+
+
+def load_tensors(model_dir: Path) -> LazyTensors:
+    return LazyTensors(sorted(model_dir.glob("*.safetensors")))
 
 
 def quantize_q8(w: np.ndarray):
