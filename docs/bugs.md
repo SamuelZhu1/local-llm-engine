@@ -34,3 +34,30 @@ values, outside any OpenMP region. Part of the fused kernel's speed-up comes
 from doing that work inside the threaded matvec instead. Kept as is on
 purpose, since it is what an unfused pipeline does, but noted so the fusion
 numbers are read correctly.
+
+## 4. Adaptive draft length drafted too little (biased acceptance estimate)
+
+**Symptom.** On the first Qwen2.5-3B benchmark prompt, the adaptive policy ran
+0.94x of greedy speed while a fixed draft of 4 tokens ran 1.17x, even though
+the policy is supposed to pick the best draft length.
+
+**Cause.** It estimated the per-token acceptance rate as (drafts kept) /
+(drafts proposed) for each step. A step keeps the longest matching prefix, so
+with a true acceptance rate of 0.8 and 8 drafted tokens the mean of that ratio
+is about 0.41. The cost model then believed long drafts rarely pay off and
+chose short ones.
+
+**Fix.** Count each step as m successes plus one failure when m < k (the
+mismatch that ends the step) and estimate a = successes / (successes +
+failures), with an exponential moving average on both counts.
+
+## 5. Exporting Qwen2.5-3B ran out of memory
+
+**Symptom.** The exporter was killed on a 15 GB machine.
+
+**Cause.** It loaded every tensor as FP32 before writing (about 12 GB for 3B
+parameters) through PyTorch.
+
+**Fix.** Read the .safetensors files directly with NumPy memory maps, one
+tensor at a time, widening BF16 to FP32 by shifting the 16 bits into the top
+half of a uint32. The exporter no longer needs PyTorch.
