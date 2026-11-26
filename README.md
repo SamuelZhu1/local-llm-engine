@@ -150,6 +150,94 @@ python scripts/run_gpu_measurements.py --model-dir Qwen2.5-0.5B-Instruct --weigh
 On Windows, CMake downloads the Khronos OpenCL headers and ICD loader if no
 OpenCL SDK is installed; the GPU driver provides the OpenCL runtime.
 
+## Speculative decoding
+
+`scripts/spec_decode.py` adds speculative decoding on top of the engine. A cheap
+drafter proposes k tokens, the target model checks all of them in one forward
+pass (`Model.verify`), keeps the longest prefix that matches its own greedy
+choice plus one token of its own, and rolls the KV cache back with
+`Model.truncate`. Output is token for token the same as plain greedy decoding;
+the tests check that for every drafter and policy, and the benchmark checks it
+on every prompt.
+
+Two drafters:
+
+- **Draft model:** Qwen2.5-0.5B-Instruct (INT8) drafting for Qwen2.5-3B-Instruct (INT8).
+- **Prompt lookup:** copies the tokens that followed the last matching n-gram in
+  the prompt or output so far. No second model.
+
+Two ways to pick k:
+
+- **Fixed:** k = 4 every step.
+- **Adaptive (`AdaptiveK`):** before decoding, time one decode step, `verify(n)`
+  for n = 2..9 and one draft token on this machine. Each step pick the k that
+  maximises expected tokens per second,
+  `E(k) / (k * t_draft + t_verify(k + 1))` with `E(k) = (1 - a^(k+1)) / (1 - a)`,
+  where `a` is a running estimate of the per-token acceptance rate. k = 0 means
+  a plain decode step; it probes k = 1 every 8 steps so it can turn back on.
+
+### Results (Dec 8 2026)
+
+30 real prompts from NVIDIA's [SPEED-Bench](https://huggingface.co/datasets/nvidia/SPEED-Bench)
+qualitative split (3 per category, 10 categories), 64 new tokens each, greedy,
+4 threads on a 4-core Intel Xeon (2.3 GHz, AVX-512). Speedup is total greedy
+decode time over total speculative decode time. Raw numbers:
+[`results/spec_2026-12-08.json`](results/spec_2026-12-08.json).
+
+| | Prompt lookup, k=4 | Prompt lookup, adaptive | 0.5B draft, k=4 | 0.5B draft, adaptive |
+|---|---|---|---|---|
+| All 30 real prompts | 0.96x | 1.09x | 1.16x | **1.33x** |
+| Coding | 0.96x | 1.05x | 1.47x | 1.68x |
+| Math | 1.07x | 1.09x | 1.65x | 1.83x |
+| QA | 0.89x | 1.04x | 0.94x | 1.20x |
+| Prompts slower than greedy | 17 of 30 | 3 of 30 | 4 of 30 | **0 of 30** |
+| Same output as greedy | 30 of 30 | 30 of 30 | 30 of 30 | 30 of 30 |
+| 6 random-token prompts | 1.42x | **1.47x** | 1.14x | 1.40x |
+
+What the numbers say:
+
+- **Checking drafts is not free on a CPU.** On a GPU, verifying 5 tokens costs
+  about the same as decoding 1 because decode leaves the compute units idle. On
+  this CPU `verify(5)` costs 1.8x a decode step, so a fixed k=4 only pays off
+  when most drafts are accepted (coding, math) and loses time on open-ended
+  prompts.
+- **Choosing k per step fixes that.** The adaptive policy drafts long when the
+  drafter is on a run and stops drafting when it isn't, so no prompt ran
+  slower than greedy.
+- **Random-token prompts flatter prompt lookup.** On random token ids the model
+  tends to repeat pieces of the prompt back, which prompt lookup predicts
+  easily: 1.47x there versus 1.09x on real prompts. This is the reason
+  SPEED-Bench exists, and why these numbers use its real prompts only.
+- **SPEED-Bench note:** the public `qualitative` split has 880 rows, but 494 of
+  them are placeholders ("FULL BENCHMARK DATA SHOULD BE FETCHED FROM THE SOURCE
+  USING SPECDEC_BENCH"); `scripts/bench_spec.py` skips them. The summarization
+  category has no real prompts in the public split.
+
+### Few-token kernel
+
+`verify` runs the matmuls on 2 to 16 tokens at once. The prefill GEMM
+dequantizes each INT8 tile once per prompt chunk, which is the wrong trade for
+a handful of tokens. `gemm_q8_small` keeps each loaded INT8 weight in registers,
+widens it to float once and multiplies it into every token's accumulator
+(AVX-512: up to 8 tokens per block; AVX2: 2 or 4). On Qwen2.5-3B, median of 9
+([`results/verify_kernel_2026-12-08.json`](results/verify_kernel_2026-12-08.json)):
+
+| | decode (1 token) | verify(2) | verify(4) | verify(8) |
+|---|---|---|---|---|
+| Tiled prefill GEMM | 156 ms | 211 ms | 293 ms | 424 ms |
+| Few-token kernel, AVX2 | 162 ms | 227 ms | 288 ms | 326 ms |
+| Few-token kernel, AVX-512 | 158 ms | 161 ms | 225 ms | **276 ms** |
+
+Build with AVX-512: `pip install . -C cmake.define.LLE_AVX512=ON`.
+
+Run the benchmark:
+
+```bash
+python scripts/bench_spec.py --target models/q3b_int8.bin --draft models/q05_int8.bin \
+  --tokenizer <qwen tokenizer.json> --speedbench <qualitative parquet> \
+  --per-category 3 --synthetic 6 --new 64 --out results
+```
+
 ## Build and run
 
 ```bash
