@@ -1,0 +1,131 @@
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include "kernels.h"
+#include "model.h"
+
+namespace py = pybind11;
+using lle::Model;
+
+template <typename T>
+using arr = py::array_t<T, py::array::c_style | py::array::forcecast>;
+
+namespace {
+
+py::array_t<float> logits_copy(const Model& m, const float* p) {
+  py::array_t<float> out(m.config().vocab);
+  std::copy(p, p + m.config().vocab, out.mutable_data());
+  return out;
+}
+
+// Kernel wrappers so pytest can compare each op with PyTorch.
+py::array_t<float> k_gemv_q8(arr<int8_t> q, arr<float> s, arr<float> x, int rows, int cols) {
+  py::array_t<float> y(rows);
+  lle::gemv_q8(q.data(), s.data(), x.data(), y.mutable_data(), rows, cols);
+  return y;
+}
+py::array_t<float> k_gemv_f32(arr<float> w, arr<float> x, int rows, int cols) {
+  py::array_t<float> y(rows);
+  lle::gemv_f32(w.data(), x.data(), y.mutable_data(), rows, cols);
+  return y;
+}
+py::array_t<float> k_gemm_q8(arr<int8_t> q, arr<float> s, arr<float> X, int T, int rows, int cols) {
+  py::array_t<float> Y({T, rows});
+  lle::gemm_q8(q.data(), s.data(), X.data(), Y.mutable_data(), T, rows, cols);
+  return Y;
+}
+py::array_t<float> k_gemm_f32(arr<float> w, arr<float> X, int T, int rows, int cols) {
+  py::array_t<float> Y({T, rows});
+  lle::gemm_f32(w.data(), X.data(), Y.mutable_data(), T, rows, cols);
+  return Y;
+}
+py::array_t<float> k_swiglu_q8(arr<float> x, arr<int8_t> q, arr<float> s, int inter, int cols, float eps) {
+  py::array_t<float> h(inter);
+  lle::rmsnorm_swiglu_q8(x.data(), q.data(), s.data(), h.mutable_data(), inter, cols, eps);
+  return h;
+}
+py::array_t<float> k_rope(arr<float> v, arr<float> cos, arr<float> sin) {
+  py::array_t<float> out(v.size());
+  std::copy(v.data(), v.data() + v.size(), out.mutable_data());
+  lle::rope_inplace(out.mutable_data(), static_cast<int>(v.size()), cos.data(), sin.data());
+  return out;
+}
+py::array_t<float> k_attention(arr<float> q, arr<float> k, arr<float> v, float scale) {
+  const int hd = static_cast<int>(q.size());
+  const int n = static_cast<int>(k.size() / hd);
+  py::array_t<float> out(hd);
+  lle::attention_online(q.data(), k.data(), v.data(), n, hd, hd, scale, out.mutable_data());
+  return out;
+}
+
+}  // namespace
+
+PYBIND11_MODULE(llmengine, m) {
+  m.doc() = "CPU inference engine for Qwen2-style models";
+
+  py::class_<Model>(m, "Model")
+      .def(py::init<const std::string&, int, int>(), py::arg("path"),
+           py::arg("threads") = 0, py::arg("max_ctx") = 2048)
+      .def("prefill",
+           [](Model& self, arr<int32_t> ids) {
+             const float* p;
+             {
+               py::gil_scoped_release nogil;
+               p = self.prefill(ids.data(), static_cast<int>(ids.size()));
+             }
+             return logits_copy(self, p);
+           })
+      .def("decode",
+           [](Model& self, int32_t token) {
+             const float* p;
+             {
+               py::gil_scoped_release nogil;
+               p = self.decode(token);
+             }
+             return logits_copy(self, p);
+           })
+      .def("prefill_all",
+           [](Model& self, arr<int32_t> ids) {
+             std::vector<float> v;
+             {
+               py::gil_scoped_release nogil;
+               v = self.prefill_all(ids.data(), static_cast<int>(ids.size()));
+             }
+             const py::ssize_t n = ids.size(), V = self.config().vocab;
+             py::array_t<float> out({n, V});
+             std::copy(v.begin(), v.end(), out.mutable_data());
+             return out;
+           })
+      .def("reset", &Model::reset)
+      .def_property_readonly("pos", &Model::pos)
+      .def_property_readonly("quantized", &Model::quantized)
+      .def_property_readonly("weight_bytes", &Model::weight_bytes)
+      .def_property_readonly("vocab", [](const Model& s) { return s.config().vocab; })
+      .def_readwrite("fuse_norm", &Model::fuse_norm)
+      .def_readwrite("fuse_swiglu", &Model::fuse_swiglu)
+      .def_property(
+          "fused", [](const Model& s) { return s.fuse_norm && s.fuse_swiglu; },
+          [](Model& s, bool v) { s.fuse_norm = v; s.fuse_swiglu = v; })
+      .def_readwrite("trace", &Model::trace)
+      .def("get_trace", [](const Model& self) {
+        py::list out;
+        const int H = self.config().hidden;
+        for (const auto& t : self.trace_) {
+          py::array_t<float> a({static_cast<py::ssize_t>(t.size() / H), static_cast<py::ssize_t>(H)});
+          std::copy(t.begin(), t.end(), a.mutable_data());
+          out.append(a);
+        }
+        return out;
+      });
+
+  py::module_ k = m.def_submodule("kernels", "raw kernels for testing");
+  k.attr("GROUP") = lle::kGroup;
+  k.def("gemv_q8", &k_gemv_q8);
+  k.def("gemv_f32", &k_gemv_f32);
+  k.def("gemm_q8", &k_gemm_q8);
+  k.def("gemm_f32", &k_gemm_f32);
+  k.def("rmsnorm_swiglu_q8", &k_swiglu_q8);
+  k.def("rope", &k_rope);
+  k.def("attention", &k_attention);
+}
