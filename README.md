@@ -131,7 +131,7 @@ KV cache in device buffers, binds buffers by name and replays the decode or pref
   kernel. The full model on the GPU backend is compared with the CPU engine
   (`tests/test_gpu_model.py`, `scripts/accuracy_gpu.py`).
 
-GPU_RESULTS_PLACEHOLDER
+GPU timings: not measured yet. The kernels and the backend pass their correctness tests on PoCL in CI.
 
 Run it on a GPU (Windows or Linux, any OpenCL 1.2 GPU driver):
 
