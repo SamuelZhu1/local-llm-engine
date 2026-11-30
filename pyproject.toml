@@ -1,0 +1,13 @@
+[build-system]
+requires = ["scikit-build-core>=0.8", "pybind11>=2.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "llmengine"
+version = "0.1.0"
+description = "CPU inference engine with INT8 and fused kernels for Qwen2.5-0.5B"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[tool.scikit-build]
+cmake.define = {LLE_BUILD_TESTS = "OFF"}
