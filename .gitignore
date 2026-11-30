@@ -1,0 +1,7 @@
+build/
+*.bin
+*.so
+__pycache__/
+*.egg-info/
+.pytest_cache/
+models/
