@@ -78,7 +78,9 @@ tracker (Python) -> HF tokenizer -> llmengine.Model.prefill/decode (pybind11)
   the accumulator when the max changes), grouped-query attention with 7 query
   heads per KV head, rotate-half RoPE from precomputed tables.
 - **Memory**: activations and the KV cache live in one arena sized at load, so
-  decoding allocates nothing.
+  decoding allocates nothing: `tools/count_allocs.cpp` counts 0 `malloc` and
+  0 `operator new` calls over 200 decoded tokens. With the default 2,048-token
+  context the arena is 71 MB.
 
 ## Build and run
 
