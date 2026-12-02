@@ -72,6 +72,17 @@ def test_decode_path_equals_prefill_path(tiny_model, kernel_dirs, prompt):
     assert np.abs(step - last).max() < 1e-3
 
 
+@pytest.mark.parametrize("variant", ["fused", "unfused"])
+def test_prefill_all_matches_cpu_engine(tiny_model, kernel_dirs, prompt, variant):
+    _, _, int8 = tiny_model
+    cpu = llmengine.Model(str(int8), threads=2, max_ctx=512)
+    g = gpu(int8, kernel_dirs[variant], max_chunk=16)
+    want, got = cpu.prefill_all(prompt), g.prefill_all(prompt)
+    assert got.shape == want.shape
+    assert pcc(got, want) > 0.99999
+    assert (got.argmax(1) == want.argmax(1)).mean() > 0.97
+
+
 def test_fused_uses_fewer_launches(tiny_model, kernel_dirs):
     _, _, int8 = tiny_model
     f, u = gpu(int8, kernel_dirs["fused"]), gpu(int8, kernel_dirs["unfused"])

@@ -158,6 +158,18 @@ PYBIND11_MODULE(llmengine, m) {
              std::copy(p, p + self.vocab(), out.mutable_data());
              return out;
            })
+      .def("prefill_all",
+           [](lle::GpuModel& self, arr<int32_t> ids) {
+             std::vector<float> v;
+             {
+               py::gil_scoped_release nogil;
+               v = self.prefill_all(ids.data(), static_cast<int>(ids.size()));
+             }
+             const py::ssize_t n = ids.size(), V = self.vocab();
+             py::array_t<float> out({n, V});
+             std::copy(v.begin(), v.end(), out.mutable_data());
+             return out;
+           })
       .def("reset", &lle::GpuModel::reset)
       .def_property_readonly("pos", &lle::GpuModel::pos)
       .def_property_readonly("vocab", &lle::GpuModel::vocab)
