@@ -1,0 +1,36 @@
+{
+  "device": "cpu-skylake-avx512-Intel(R) Xeon(R) Processor @ 2.30GHz (Portable Computing Language)",
+  "tokens": 2048,
+  "window": 512,
+  "backends": {
+    "cpu_engine": {
+      "ppl": 19.022549350330642
+    },
+    "gpu_build/fused": {
+      "ppl": 19.022551173445795,
+      "pcc_mean": 0.9999999999863278,
+      "pcc_min": 0.999999999090785,
+      "top1_agree": 1.0,
+      "max_rel_err": 1.987336145248264e-05
+    },
+    "gpu_build/unfused": {
+      "ppl": 19.02254944039496,
+      "pcc_mean": 0.9999999999840294,
+      "pcc_min": 0.9999999982992543,
+      "top1_agree": 1.0,
+      "max_rel_err": 2.6816704121301882e-05
+    }
+  },
+  "decode_check": {
+    "gpu_build/fused": {
+      "positions": 64,
+      "pcc_min": 0.9999999999800698,
+      "top1_agree": 1.0
+    },
+    "gpu_build/unfused": {
+      "positions": 64,
+      "pcc_min": 0.9999999999833619,
+      "top1_agree": 1.0
+    }
+  }
+}
