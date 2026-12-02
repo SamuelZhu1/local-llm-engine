@@ -13,18 +13,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: System packages
-        run: sudo apt-get update && sudo apt-get install -y libgtest-dev
+        run: sudo apt-get update && sudo apt-get install -y libgtest-dev pocl-opencl-icd ocl-icd-opencl-dev opencl-headers clinfo && clinfo -l
       - name: Python packages
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install transformers safetensors numpy pybind11 scikit-build-core pytest pyarrow
+          pip install transformers safetensors numpy pybind11 scikit-build-core pytest pyarrow pyopencl
       - name: Build C++ library and kernel tests
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -Dpybind11_DIR=$(python -m pybind11 --cmakedir)
           cmake --build build -j
-      - name: GoogleTest kernel tests
-        run: ./build/test_kernels
+      - name: GoogleTest kernel and GPU host tests
+        run: ./build/test_kernels && ./build/test_gpu_host
       - name: Install Python module
         run: pip install -e . --no-build-isolation
-      - name: pytest (ops and tiny Qwen2 model vs PyTorch)
+      - name: pytest (ops, tiny Qwen2 vs PyTorch, kgen kernels and the OpenCL backend on PoCL)
         run: pytest -q tests
