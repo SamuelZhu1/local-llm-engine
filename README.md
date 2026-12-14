@@ -150,6 +150,58 @@ python scripts/run_gpu_measurements.py --model-dir Qwen2.5-0.5B-Instruct --weigh
 On Windows, CMake downloads the Khronos OpenCL headers and ICD loader if no
 OpenCL SDK is installed; the GPU driver provides the OpenCL runtime.
 
+## CUDA backend
+
+kgen's OpenCL kernels run on any GPU, but on an NVIDIA card the questions I
+wanted to answer need CUDA's own tools: where does decode time go between
+kernel launches (Nsight Systems), how close does a kernel get to the memory
+bandwidth (Nsight Compute), and how far is my GEMM from cuBLAS on tensor
+cores. `src/cuda/` is a hand-written CUDA backend for the same weights file.
+
+```
+decode (one token, memory bound: every step reads all INT8 weights once)
+  fused:   [norm+QKV+bias+RoPE+KV write] [attention] [o_proj+residual]
+           [norm+gate/up+SwiGLU] [down+residual]          5 launches per layer
+  unfused: one kernel per op                              12 launches per layer
+  + embed, final norm, lm_head, argmax on the GPU         -> 124 vs 292 per token (24 layers)
+  CUDA Graph: token and position live in device memory and argmax writes the
+  next token, so the whole fused step is captured once and replayed with no
+  host work between tokens
+prefill (many tokens, compute bound)
+  custom:  INT8 tiled GEMM, 64x64 output tile, each INT8 tile dequantized once
+           into shared memory and reused by 64 tokens
+  cuBLAS:  weights converted to FP16 once at load, cublasGemmEx on tensor cores
+           with FP32 accumulation
+```
+
+- **Matvec layouts.** The decode matrix-vector kernel comes in three data
+  layouts so their bandwidth can be compared: a warp per row (32 threads
+  split a row, reads are coalesced), a thread per row on row-major weights
+  (each thread walks its own row, so a warp's loads hit 32 rows), and a
+  thread per row on 16-row tiles (the same 16-byte chunk of 16 rows stored
+  together, so the loads are coalesced again).
+- **Correctness.** `tests/test_cuda_model.py` checks every decode variant,
+  both prefill paths, chunked prefill, on-device greedy generation and each
+  matvec layout against the CPU engine and numpy on the tiny random Qwen2.
+  CI has no GPU, so it only compiles the backend in an `nvidia/cuda` container.
+
+GPU timings: not measured yet.
+
+Build and measure (Windows with Visual Studio 2022 and CUDA Toolkit 12.x, or Linux):
+
+```bash
+pip install -e . --no-build-isolation -Ccmake.define.LLE_CUDA=ON -Ccmake.define.LLE_GPU=OFF
+cmake -S . -B build -DLLE_CUDA=ON -DLLE_GPU=OFF && cmake --build build --config Release  # bench_cuda
+pytest -q tests/test_cuda_model.py
+python scripts/run_cuda_measurements.py --weights qwen_int8.bin --model-dir Qwen2.5-0.5B-Instruct \
+    --wikitext test-00000-of-00001.parquet --bench build/Release/bench_cuda.exe
+```
+
+The CUDA backend needs an all-INT8 export (`--dtype int8` without
+`--fp32-embed`). `run_cuda_measurements.py` writes everything to `results/`,
+including Nsight Systems and Nsight Compute captures when `nsys` and `ncu`
+are on PATH.
+
 ## Speculative decoding
 
 `scripts/spec_decode.py` adds speculative decoding on top of the engine. A cheap
@@ -284,6 +336,8 @@ python scripts/profile_decode.py qwen_int8.bin     # fusion on/off, run under pe
   backend against the CPU engine (fused, unfused, tiled layout, chunked
   prefill, logits for every position), the program binary cache, and the
   manifest parser.
+- `tests/test_cuda_model.py`: the CUDA backend against the CPU engine (needs an
+  NVIDIA GPU; skipped otherwise).
 
 CI (GitHub Actions) builds the library, runs all suites on PoCL (so no GPU is
 needed for correctness), and needs no model download. Bugs found along the way are in [`docs/bugs.md`](docs/bugs.md).

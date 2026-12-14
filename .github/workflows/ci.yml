@@ -28,3 +28,22 @@ jobs:
         run: pip install -e . --no-build-isolation
       - name: pytest (ops, tiny Qwen2 vs PyTorch, kgen kernels and the OpenCL backend on PoCL)
         run: pytest -q tests
+
+  cuda-build:
+    # No GPU on GitHub's runners: this job only checks that the CUDA backend,
+    # bench_cuda and the Python module compile and link against CUDA 12.
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: apt-get update && apt-get install -y cmake g++ python3-dev python3-pip && pip3 install pybind11
+      - name: Build with -DLLE_CUDA=ON
+        run: |
+          cmake -S . -B build -DLLE_CUDA=ON -DLLE_GPU=OFF -DLLE_BUILD_TESTS=OFF \
+            -DCMAKE_CUDA_ARCHITECTURES="75;86" -Dpybind11_DIR=$(python3 -m pybind11 --cmakedir)
+          cmake --build build -j
+      - name: Module imports with the CUDA backend
+        run: cd build && python3 -c "import llmengine; assert llmengine.has_cuda"
