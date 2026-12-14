@@ -75,6 +75,28 @@ if(LLE_GPU)
   endif()
 endif()
 
+# ---- CUDA backend (hand-written kernels, CUDA Graph decode, cuBLAS prefill) ----
+option(LLE_CUDA "Build the CUDA backend" OFF)
+if(LLE_CUDA)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    # Turing (T4, RTX 20) through Ada (RTX 40); "native" needs a GPU at configure time.
+    set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89)
+  endif()
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  add_library(lle_cuda STATIC src/cuda/cuda_model.cu)
+  target_include_directories(lle_cuda PUBLIC src)
+  target_compile_features(lle_cuda PUBLIC cxx_std_17)
+  set_target_properties(lle_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
+  target_compile_options(lle_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  target_link_libraries(lle_cuda PUBLIC CUDA::cudart CUDA::cublas)
+
+  # Standalone benchmark, so Nsight Systems / Nsight Compute can profile
+  # the engine without Python in the timeline.
+  add_executable(bench_cuda src/cuda/bench_cuda.cpp)
+  target_link_libraries(bench_cuda PRIVATE lle_cuda)
+endif()
+
 # ---- Python module ----
 find_package(Python COMPONENTS Interpreter Development.Module QUIET)
 find_package(pybind11 CONFIG QUIET)
@@ -85,6 +107,10 @@ if(pybind11_FOUND)
   if(TARGET lle_gpu)
     target_link_libraries(llmengine PRIVATE lle_gpu)
     target_compile_definitions(llmengine PRIVATE LLE_GPU)
+  endif()
+  if(TARGET lle_cuda)
+    target_link_libraries(llmengine PRIVATE lle_cuda)
+    target_compile_definitions(llmengine PRIVATE LLE_CUDA)
   endif()
   install(TARGETS llmengine DESTINATION .)
 endif()

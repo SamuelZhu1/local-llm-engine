@@ -7,6 +7,9 @@
 #ifdef LLE_GPU
 #include "gpu/gpu_model.h"
 #endif
+#ifdef LLE_CUDA
+#include "cuda/cuda_model.h"
+#endif
 
 namespace py = pybind11;
 using lle::Model;
@@ -208,6 +211,109 @@ PYBIND11_MODULE(llmengine, m) {
            py::arg("runs") = 10);
 #else
   m.attr("has_gpu") = false;
+#endif
+
+#ifdef LLE_CUDA
+  m.attr("has_cuda") = true;
+  py::enum_<lle::MatvecLayout>(m, "MatvecLayout")
+      .value("warp_row", lle::MatvecLayout::kWarpRow)
+      .value("thread_row", lle::MatvecLayout::kThreadRow)
+      .value("thread_tiled", lle::MatvecLayout::kThreadTiled);
+  auto vec_out = [](const float* p, int n) {
+    py::array_t<float> out(n);
+    std::copy(p, p + n, out.mutable_data());
+    return out;
+  };
+  py::class_<lle::CudaModel>(m, "CudaModel")
+      .def(py::init([](const std::string& path, int device, int max_ctx, int max_chunk, bool fused,
+                       bool graph, bool prefill_cublas, lle::MatvecLayout layout) {
+             lle::CudaOptions o;
+             o.device = device;
+             o.max_ctx = max_ctx;
+             o.max_chunk = max_chunk;
+             o.fused = fused;
+             o.graph = graph;
+             o.prefill_cublas = prefill_cublas;
+             o.layout = layout;
+             return std::make_unique<lle::CudaModel>(path, o);
+           }),
+           py::arg("path"), py::arg("device") = 0, py::arg("max_ctx") = 2048, py::arg("max_chunk") = 512,
+           py::arg("fused") = true, py::arg("graph") = true, py::arg("prefill_cublas") = true,
+           py::arg("layout") = lle::MatvecLayout::kWarpRow)
+      .def("prefill",
+           [vec_out](lle::CudaModel& self, arr<int32_t> ids) {
+             const float* p;
+             {
+               py::gil_scoped_release nogil;
+               p = self.prefill(ids.data(), static_cast<int>(ids.size()));
+             }
+             return vec_out(p, self.vocab());
+           })
+      .def("decode",
+           [vec_out](lle::CudaModel& self, int32_t token) {
+             const float* p;
+             {
+               py::gil_scoped_release nogil;
+               p = self.decode(token);
+             }
+             return vec_out(p, self.vocab());
+           })
+      .def("prefill_all",
+           [](lle::CudaModel& self, arr<int32_t> ids) {
+             std::vector<float> v;
+             {
+               py::gil_scoped_release nogil;
+               v = self.prefill_all(ids.data(), static_cast<int>(ids.size()));
+             }
+             const py::ssize_t n = ids.size(), V = self.vocab();
+             py::array_t<float> out({n, V});
+             std::copy(v.begin(), v.end(), out.mutable_data());
+             return out;
+           })
+      .def("generate_greedy",
+           [](lle::CudaModel& self, int32_t first, int n) {
+             py::gil_scoped_release nogil;
+             return self.generate_greedy(first, n);
+           })
+      .def("time_decode",
+           [](lle::CudaModel& self, int32_t first, int n, int runs) {
+             py::gil_scoped_release nogil;
+             return self.time_decode(first, n, runs).ms;
+           },
+           py::arg("first"), py::arg("n"), py::arg("runs") = 10)
+      .def("time_prefill",
+           [](lle::CudaModel& self, arr<int32_t> ids, int runs) {
+             const int n = static_cast<int>(ids.size());
+             py::gil_scoped_release nogil;
+             return self.time_prefill(ids.data(), n, runs).ms;
+           },
+           py::arg("ids"), py::arg("runs") = 10)
+      .def("matvec_bandwidth_gbs", &lle::CudaModel::matvec_bandwidth_gbs, py::arg("layout"),
+           py::arg("iters") = 200, py::arg("runs") = 5)
+      .def("copy_bandwidth_gbs", &lle::CudaModel::copy_bandwidth_gbs, py::arg("bytes") = size_t(256) << 20,
+           py::arg("runs") = 10)
+      .def("test_matvec",
+           [](lle::CudaModel& self, int layer, lle::MatvecLayout layout, arr<float> x) {
+             std::vector<float> xv(x.data(), x.data() + x.size());
+             auto y = self.test_matvec(layer, layout, xv);
+             py::array_t<float> out(static_cast<py::ssize_t>(y.size()));
+             std::copy(y.begin(), y.end(), out.mutable_data());
+             return out;
+           })
+      .def("reset", &lle::CudaModel::reset)
+      .def_property_readonly("pos", &lle::CudaModel::pos)
+      .def_property_readonly("vocab", &lle::CudaModel::vocab)
+      .def_property_readonly("device_name", &lle::CudaModel::device_name)
+      .def_property_readonly("device_bytes", &lle::CudaModel::device_bytes)
+      .def_property_readonly("decode_weight_bytes", &lle::CudaModel::decode_weight_bytes)
+      .def_property_readonly("peak_bandwidth_gbs", &lle::CudaModel::peak_bandwidth_gbs)
+      .def_property_readonly("launches_per_token", &lle::CudaModel::launches_per_token)
+      .def_property("fused", &lle::CudaModel::fused, &lle::CudaModel::set_fused)
+      .def_property("graph", &lle::CudaModel::graph, &lle::CudaModel::set_graph)
+      .def_property("prefill_cublas", &lle::CudaModel::prefill_cublas, &lle::CudaModel::set_prefill_cublas)
+      .def_property("layout", &lle::CudaModel::layout, &lle::CudaModel::set_layout);
+#else
+  m.attr("has_cuda") = false;
 #endif
 
   py::module_ k = m.def_submodule("kernels", "raw kernels for testing");
